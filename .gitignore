@@ -27,3 +27,5 @@ Deep-Plant-Disease-Dataset-Is-All-You-Need-for-Plant-Disease-Identification/
 # OS
 Thumbs.db
 .DS_Store
+# Active virtual environment
+.venv/

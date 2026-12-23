@@ -286,20 +286,22 @@ def import_districts_from_csv(csv_file):
             # -------------------------------------------------
 
             state_name = (
-                row.get("stateNameEnglish")
-                or row.get("State Name")
-                or row.get("state_name")
-                or row.get("State")
-                or ""
-            ).strip()
+    row.get("state_name_english")
+    or row.get("stateNameEnglish")
+    or row.get("State Name")
+    or row.get("state_name")
+    or row.get("State")
+    or ""
+     ).strip()
 
             district_name = (
-                row.get("districtNameEnglish")
-                or row.get("District Name")
-                or row.get("district_name")
-                or row.get("District")
-                or ""
-            ).strip()
+    row.get("district_name_english")
+    or row.get("districtNameEnglish")
+    or row.get("District Name")
+    or row.get("district_name")
+    or row.get("District")
+    or ""
+).strip()
 
             if not state_name or not district_name:
                 skipped += 1

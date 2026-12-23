@@ -4,6 +4,8 @@ import requests
 import sqlite3
 from datetime import datetime
 import os
+import subprocess
+import json
 from sympy import python
 from werkzeug.utils import secure_filename
 from werkzeug.security import generate_password_hash, check_password_hash
@@ -61,6 +63,8 @@ def require_login():
         "signup",
         "api_login",
         "api_signup",
+        "get_languages",
+        "get_translations",
         "static"
     ]
 
@@ -139,9 +143,26 @@ init_farm_profiles_table()
 
 @app.context_processor
 def inject_language_data():
-
+    language = request.cookies.get("agrivision_language", "en").strip().lower()
+    conn = db_connection()
+    try:
+        selected = conn.execute(
+            "SELECT code FROM languages WHERE code = ? AND is_active = 1",
+            (language,)
+        ).fetchone()
+        if not selected:
+            language = "en"
+    except sqlite3.Error:
+        app.logger.exception("Unable to resolve the requested language.")
+        language = "en"
+    finally:
+        conn.close()
     return {
-        "language_system_enabled": True
+        "language_system_enabled": True,
+        "current_language": language,
+        "translate": lambda key, default_text="": get_translation(
+            language, key, default_text
+        )
     }
 
 # =========================================================
@@ -178,7 +199,8 @@ def get_languages():
             ]
         })
 
-    except sqlite3.Error as e:
+    except sqlite3.Error:
+        app.logger.exception("Unable to load the language list.")
 
         return jsonify({
             "error": "Unable to load languages.",
@@ -226,38 +248,55 @@ def get_translations(language):
             }), 404
 
 
-        translations = conn.execute("""
-            SELECT
-                t.translation_key,
-                t.translated_text
-            FROM translations t
-
-            WHERE t.language_id = ?
-
-            ORDER BY t.translation_key
-        """, (
-            language_row["id"],
-        )).fetchall()
-
-
-        return jsonify({
-
-            "language":
-            language,
-
-            "translations": {
-
-                row["translation_key"]:
-                row["translated_text"]
-
-                for row in translations
-
+        english_row = conn.execute("""
+            SELECT id
+            FROM languages
+            WHERE code = 'en' AND is_active = 1
+            LIMIT 1
+        """).fetchone()
+        english_translations = {}
+        if english_row:
+            english_translations = {
+                row["translation_key"]: row["translated_text"]
+                for row in conn.execute("""
+                    SELECT translation_key, translated_text
+                    FROM translations
+                    WHERE language_id = ?
+                """, (english_row["id"],)).fetchall()
             }
 
+        language_translations = conn.execute("""
+            SELECT t.translation_key, t.translated_text
+            FROM translations t
+            WHERE t.language_id = ?
+            ORDER BY t.translation_key
+        """, (language_row["id"],)).fetchall()
+
+        translated = {
+            row["translation_key"]: row["translated_text"]
+            for row in language_translations
+        }
+        missing_keys = sorted(
+            key for key in english_translations
+            if not translated.get(key)
+        )
+        translations = dict(english_translations)
+        translations.update(translated)
+
+        return jsonify({
+            "language": language,
+            "translations": translations,
+            "missing_keys": missing_keys,
+            "total_keys": len(english_translations),
+            "translated_keys": len(english_translations) - len(missing_keys)
         })
 
 
-    except sqlite3.Error as e:
+    except sqlite3.Error:
+        app.logger.exception(
+            "Unable to load translations for language %s.",
+            language
+        )
 
         return jsonify({
 
@@ -304,13 +343,29 @@ def get_translation(language, key, default_text):
             key
         )).fetchone()
 
-        if result:
+        if result and result["translated_text"]:
             return result["translated_text"]
+
+        if language != "en":
+            english_result = conn.execute("""
+                SELECT t.translated_text
+                FROM translations t
+                JOIN languages l ON l.id = t.language_id
+                WHERE l.code = 'en'
+                AND t.translation_key = ?
+                LIMIT 1
+            """, (key,)).fetchone()
+            if english_result and english_result["translated_text"]:
+                return english_result["translated_text"]
 
         return default_text
 
     except sqlite3.Error:
-
+        app.logger.exception(
+            "Unable to look up translation key %s for language %s.",
+            key,
+            language
+        )
         return default_text
 
     finally:
@@ -1283,7 +1338,7 @@ def disease():
 # =========================================================
 # MARKET PRICE
 # =========================================================
-MARKET_API_KEY = "579b464db66ec23bdd0000015cdc410d7c554abf6b51a47d8498c4e9Y"
+MARKET_API_KEY = os.getenv("DATA_GOV_API_KEY", "").strip()
 
 
 MARKET_RESOURCE_ID = (
@@ -1302,58 +1357,27 @@ def market():
 @app.route("/api/market-prices")
 def market_prices():
 
-    crop = request.args.get(
-        "crop",
-        ""
-    ).strip()
-
-    state = request.args.get(
-        "state",
-        ""
-    ).strip()
-
-    district = request.args.get(
-        "district",
-        ""
-    ).strip()
-
-    mandi = request.args.get(
-        "mandi",
-        ""
-    ).strip()
-
+    crop = request.args.get("crop", "").strip()
+    state = request.args.get("state", "").strip()
+    district = request.args.get("district", "").strip()
+    mandi = request.args.get("mandi", "").strip()
 
     if not MARKET_API_KEY:
-
         return jsonify({
-
-            "error":
-            "Market API key is not configured yet.",
-
-            "records":
-            []
-
+            "error": "Market API key is not configured yet.",
+            "records": []
         }), 503
-
 
     api_url = (
         "https://api.data.gov.in/resource/"
         + MARKET_RESOURCE_ID
     )
 
-
     params = {
-
-        "api-key":
-        MARKET_API_KEY,
-
-        "format":
-        "json",
-
-        "limit":
-        100
+        "api-key": MARKET_API_KEY,
+        "format": "json",
+        "limit": "100"
     }
-
 
     if crop:
         params["filters[commodity]"] = crop
@@ -1367,114 +1391,72 @@ def market_prices():
     if mandi:
         params["filters[market]"] = mandi
 
-
     try:
 
-        response = requests.get(
-            api_url,
-            params=params,
-            timeout=15
+        command = [
+            "curl.exe",
+            "-4",
+            "-sS",
+            "--max-time", "45",
+            "--get",
+            api_url
+        ]
+
+        for key, value in params.items():
+            command.extend([
+                "--data-urlencode",
+                f"{key}={value}"
+            ])
+
+        result = subprocess.run(
+            command,
+            capture_output=True,
+            text=True,
+            timeout=50
         )
 
-
-        if response.status_code != 200:
-
+        if result.returncode != 0:
             return jsonify({
+                "error": "Unable to connect to market data service.",
+                "records": []
+            }), 503
 
-                "error":
-                "Government market API returned an error.",
-
-                "records":
-                []
-
-            }), response.status_code
-
-
-        data = response.json()
+        data = json.loads(result.stdout)
 
         records = []
 
-
-        for item in data.get(
-            "records",
-            []
-        ):
+        for item in data.get("records", []):
 
             records.append({
-
-                "commodity":
-                item.get(
-                    "commodity",
-                    "-"
-                ),
-
-                "state":
-                item.get(
-                    "state",
-                    "-"
-                ),
-
-                "district":
-                item.get(
-                    "district",
-                    "-"
-                ),
-
-                "market":
-                item.get(
-                    "market",
-                    "-"
-                ),
-
-                "variety":
-                item.get(
-                    "variety",
-                    "-"
-                ),
-
-                "min_price":
-                item.get(
-                    "min_price",
-                    "-"
-                ),
-
-                "max_price":
-                item.get(
-                    "max_price",
-                    "-"
-                ),
-
-                "modal_price":
-                item.get(
-                    "modal_price",
-                    "-"
-                ),
-
-                "date":
-                item.get(
-                    "arrival_date"
+                "commodity": item.get("commodity", "-"),
+                "state": item.get("state", "-"),
+                "district": item.get("district", "-"),
+                "market": item.get("market", "-"),
+                "variety": item.get("variety", "-"),
+                "min_price": item.get("min_price", "-"),
+                "max_price": item.get("max_price", "-"),
+                "modal_price": item.get("modal_price", "-"),
+                "date": (
+                    item.get("arrival_date")
+                    or item.get("date")
+                    or "-"
                 )
-                or
-                item.get(
-                    "date"
-                )
-                or
-                "-"
             })
-
 
         return jsonify({
             "records": records
         })
 
+    except (
+        subprocess.TimeoutExpired,
+        json.JSONDecodeError,
+        OSError
+    ):
 
-    except requests.exceptions.RequestException as e:
-
-     return jsonify({
-        "error": "Unable to connect to market data service.",
-        "details": str(e),
-        "records": []
-    }), 503
+        return jsonify({
+            "error": "Unable to retrieve valid market data.",
+            "records": []
+        }), 503
 
 
 # =========================================================
